@@ -706,6 +706,53 @@ error:
 
 /* The caller is responsible for ensuring that the given data is valid. */
 
+/* ---- PoC: bytecode-keyed unwinding ---------------------------------------
+ * Code objects (and so their inline bytecode) are allocated from a reserved
+ * arena rather than from the object allocator.  A second range of the same
+ * size, the "shadow", follows it: a frame's PC, as far as an unwinder is
+ * concerned, is its bytecode address plus PYCODE_ARENA_SIZE.  The shadow is
+ * never read, written or executed; it exists so that those PCs fall inside
+ * this binary, in a code-flagged section, covered by ONE hand-written FDE
+ * whose rules (code_arena_cfi.h) walk the _PyInterpreterFrame chain.
+ * Using shadow addresses rather than the bytecode's own keeps a debugger's
+ * return-address breakpoints out of live bytecode.
+ * Nothing is ever freed (PoC). */
+#define PYCODE_ARENA_SIZE 0x10000000
+#include "code_arena_cfi.h"             /* PY_BYTECODE_CFI_ASM */
+extern char _PyCode_Arena[], _PyCode_Shadow[];
+__asm__(
+"    .pushsection pycode_arena,\"awx\",@nobits\n"
+"    .balign 4096\n"
+"    .globl _PyCode_Arena\n"
+"    .type _PyCode_Arena, @object\n"
+"_PyCode_Arena:\n"                      /* the real code objects */
+"    .skip 0x10000000\n"
+"    .size _PyCode_Arena, .-_PyCode_Arena\n"
+"    .globl _PyCode_Shadow\n"
+"    .type _PyCode_Shadow, @function\n"
+"_PyCode_Shadow:\n"                     /* PC space: arena address + 0x10000000 */
+"    .cfi_startproc\n"
+PY_BYTECODE_CFI_ASM
+"    .skip 0x10000000\n"
+"    .cfi_endproc\n"
+"    .size _PyCode_Shadow, .-_PyCode_Shadow\n"
+"    .popsection\n");
+static size_t code_arena_used;
+
+static PyCodeObject *
+code_arena_new(Py_ssize_t nitems)
+{
+    size_t nbytes = (_PyObject_VAR_SIZE(&PyCode_Type, nitems) + 15) & ~(size_t)15;
+    if (code_arena_used + nbytes > PYCODE_ARENA_SIZE) {
+        return NULL;
+    }
+    PyVarObject *op = (PyVarObject *)(_PyCode_Arena + code_arena_used);
+    code_arena_used += nbytes;
+    _PyObject_InitVar(op, &PyCode_Type, nitems);
+    return (PyCodeObject *)op;
+}
+/* -------------------------------------------------------------------------- */
+
 PyCodeObject *
 _PyCode_New(struct _PyCodeConstructor *con)
 {
@@ -729,7 +776,7 @@ _PyCode_New(struct _PyCodeConstructor *con)
 #ifdef Py_GIL_DISABLED
     co = PyObject_GC_NewVar(PyCodeObject, &PyCode_Type, size);
 #else
-    co = PyObject_NewVar(PyCodeObject, &PyCode_Type, size);
+    co = code_arena_new(size);  /* PoC: was PyObject_NewVar */
 #endif
     if (co == NULL) {
         Py_XDECREF(replacement_locations);
@@ -2470,7 +2517,7 @@ code_dealloc(PyObject *self)
     }
     PyMem_Free(co->co_tlbc);
 #endif
-    PyObject_Free(co);
+    (void)co;  /* PoC: arena memory is never reused (was PyObject_Free) */
 }
 
 #ifdef Py_GIL_DISABLED
