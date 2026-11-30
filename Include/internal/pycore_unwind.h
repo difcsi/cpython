@@ -15,14 +15,17 @@ extern "C" {
  *
  *   Objects/codeobject.c  code objects live in an arena; a "shadow" range of
  *                         the same size gives every bytecode address a PC
- *   Python/ceval.c        the outermost interpreter loop of a thread saves
- *                         the context needed to resume unwinding in its own
- *                         C frame (_PyUnwindContext, below)
+ *   pycore_ceval.h, Python/ceval.c
+ *                         whoever enters the outermost interpreter loop of a
+ *                         thread saves the context needed to resume
+ *                         unwinding in C (_PyUnwindContext), and the loop
+ *                         keeps it beside its entry frame
  *   Python/frame_unwind.c the frame rules, the native-call transition, and
  *                         the names and line numbers given to the debugger
  */
 
 #include "pycore_interpframe_structs.h"   // _PyInterpreterFrame
+#include "pycore_unwind_context.h"        // _PyUnwindContext
 #include "pycore_stackref.h"              // _PyStackRef
 
 /* ---- the code-object arena ------------------------------------------------ */
@@ -50,39 +53,19 @@ extern void _PyCode_ArenaSlotReused(size_t offset);
 
 /* ---- the interpreter loop's entry frame ----------------------------------- */
 
-/* What a debugger needs to carry on unwinding in the C frame of the
- * interpreter loop once the Python frame chain is exhausted: a PC inside the
- * loop and the registers its own frame information is expressed in.  Saved
- * like a jmp_buf, so nothing depends on how the compiler laid that frame
- * out.  Callee-saved registers the loop has not saved itself still hold its
- * caller's values at that point, which is what its frame information says. */
-typedef struct {
-    void *pc, *rsp, *rbp, *rbx, *r12, *r13, *r14, *r15;
-} _PyUnwindContext;
-
-#define _Py_UNWIND_CAPTURE(ctx)                                         \
-    __asm__ volatile(                                                   \
-        "leaq 1f(%%rip), %%rax\n"                                       \
-        "movq %%rax, 0(%0)\n"                                           \
-        "1:\n"                                                          \
-        "movq %%rsp, 8(%0)\n"                                           \
-        "movq %%rbp, 16(%0)\n"                                          \
-        "movq %%rbx, 24(%0)\n"                                          \
-        "movq %%r12, 32(%0)\n"                                          \
-        "movq %%r13, 40(%0)\n"                                          \
-        "movq %%r14, 48(%0)\n"                                          \
-        "movq %%r15, 56(%0)\n"                                          \
-        : : "r"(ctx) : "rax", "memory")
-
 /* The entry frame of one run of the interpreter loop.  `unwind` sits right
  * before `frame` so the frame rules reach it at a fixed negative offset from
  * the _PyInterpreterFrame * they find at the end of the chain.  It is filled
- * in only by the outermost loop (the one entered with no current frame). */
+ * in only by the outermost loop (the one entered with no current frame),
+ * with the context its caller handed over (pycore_unwind_context.h). */
 typedef struct {
     _PyUnwindContext unwind;
     _PyInterpreterFrame frame;
     _PyStackRef stack[1];
 } _PyEntryFrame;
+
+/* The context most recently handed over on this thread. */
+extern _Py_thread_local _PyUnwindContext _PyUnwind_EntryContext;
 
 /* ---- for foreign-function layers ------------------------------------------ */
 
@@ -93,8 +76,9 @@ typedef struct {
 PyAPI_FUNC(void) _Py_CallNativeFromPython(void (*thunk)(void *), void *env);
 
 /* Gives the debugger a name and a line table for every code object it has
- * not been told about yet.  _Py_CallNativeFromPython does this itself; a
- * transition implemented elsewhere calls it before entering native code. */
+ * not been told about yet.  The interpreter loop does this on entry and
+ * _Py_CallNativeFromPython on the way out; a transition implemented
+ * elsewhere calls it before entering native code. */
 PyAPI_FUNC(void) _PyCode_RegisterNames(void);
 
 #ifdef __cplusplus

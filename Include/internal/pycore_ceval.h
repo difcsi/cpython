@@ -15,6 +15,7 @@ extern "C" {
 #include "pycore_pystate.h"       // _PyThreadState_GET()
 #include "pycore_stats.h"         // EVAL_CALL_STAT_INC()
 #include "pycore_typedefs.h"      // _PyInterpreterFrame
+#include "pycore_unwind_context.h"  // _Py_UNWIND_CAPTURE()
 
 
 /* Forward declarations */
@@ -115,6 +116,14 @@ static inline PyObject*
 _PyEval_EvalFrame(PyThreadState *tstate, _PyInterpreterFrame *frame, int throwflag)
 {
     EVAL_CALL_STAT_INC(EVAL_CALL_TOTAL);
+    if (tstate->current_frame == NULL) {
+        /* PoC: about to enter the outermost interpreter loop of this thread.
+           A debugger carries on from here once the Python frames run out
+           (pycore_unwind_context.h). */
+        _PyUnwindContext ctx;
+        _Py_UNWIND_CAPTURE(&ctx);
+        _PyUnwind_SetEntryContext(&ctx);
+    }
     if (tstate->interp->eval_frame == NULL) {
         return _PyEval_EvalFrameDefault(tstate, frame, throwflag);
     }

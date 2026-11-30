@@ -45,13 +45,16 @@ unwind_constants(void)
         ".set PYUNW_ctx_r13, %c10\n"
         ".set PYUNW_ctx_r14, %c11\n"
         ".set PYUNW_ctx_r15, %c12\n"
+        ".set PYUNW_current_frame, %c13\n"
         : : "i"(offsetof(_PyInterpreterFrame, previous)),
             "i"(offsetof(_PyInterpreterFrame, instr_ptr)),
             "i"(offsetof(_PyInterpreterFrame, owner)),
             "i"(FRAME_OWNED_BY_INTERPRETER),
             "i"(_PyCode_ARENA_SIZE),
             "i"(CTX(pc)), "i"(CTX(rsp)), "i"(CTX(rbp)), "i"(CTX(rbx)),
-            "i"(CTX(r12)), "i"(CTX(r13)), "i"(CTX(r14)), "i"(CTX(r15)));
+            "i"(CTX(r12)), "i"(CTX(r13)), "i"(CTX(r14)), "i"(CTX(r15)),
+            /* not used below; for tools that write rules of their own */
+            "i"(offsetof(PyThreadState, current_frame)));
 }
 
 /* How a Python frame is described to the unwinder (x86-64 DWARF register
@@ -294,6 +297,14 @@ __asm__(
 "    .size _PyUnwind_TransitionShim, .-_PyUnwind_TransitionShim\n"
 "    .popsection\n"
 );
+
+_Py_thread_local _PyUnwindContext _PyUnwind_EntryContext;
+
+void
+_PyUnwind_SetEntryContext(const _PyUnwindContext *ctx)
+{
+    _PyUnwind_EntryContext = *ctx;
+}
 
 void
 _Py_CallNativeFromPython(void (*thunk)(void *), void *env)

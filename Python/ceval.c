@@ -1511,10 +1511,16 @@ _PyEval_EvalFrameDefault(PyThreadState *tstate, _PyInterpreterFrame *frame, int 
     entry.frame.lltrace = 0;
 #endif
     if (tstate->current_frame == NULL) {
-        /* PoC: the outermost loop of this thread is where a debugger carries
-           on natively once the Python frames run out (pycore_unwind.h). */
-        _Py_UNWIND_CAPTURE(&entry.unwind);
+        /* PoC: the outermost loop of this thread.  Keep what its caller
+           saved, where the frame rules find it once the Python frames run
+           out (pycore_unwind.h). */
+        entry.unwind = _PyUnwind_EntryContext;
     }
+    /* PoC: code that is about to run should have a name in the debugger.
+       (One comparison when there is nothing new.)  Code created and then
+       called without leaving this loop is not seen here; it gets its name
+       at the next entry or native-call transition. */
+    _PyCode_RegisterNames();
     /* Push frame */
     entry.frame.previous = tstate->current_frame;
     frame->previous = &entry.frame;
