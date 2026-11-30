@@ -718,7 +718,7 @@ error:
  * return-address breakpoints out of live bytecode.
  * Nothing is ever freed (PoC). */
 #define PYCODE_ARENA_SIZE 0x10000000
-#include "code_arena_cfi.h"             /* PY_BYTECODE_CFI_ASM */
+#include "code_arena_cfi.h"             /* PY_BYTECODE_CFI_ASM, PY_TRANSITION_RAW_ASM */
 extern char _PyCode_Arena[], _PyCode_Shadow[];
 __asm__(
 "    .pushsection pycode_arena,\"awx\",@nobits\n"
@@ -750,6 +750,85 @@ code_arena_new(Py_ssize_t nitems)
     code_arena_used += nbytes;
     _PyObject_InitVar(op, &PyCode_Type, nitems);
     return (PyCodeObject *)op;
+}
+
+/* The native-call transition.
+ *
+ *     void _Py_CallNativeFromPython(void (*thunk)(void *), void *env);
+ *
+ * calls thunk(env).  While that call is in progress, a debugger unwinding out
+ * of it sees the Python frame that is current now as the caller, in place of
+ * the interpreter's C frames: the shim below has two descriptions.
+ *   .eh_frame    -- the truth.  Run-time unwinders (C++ exceptions,
+ *                   backtrace()) return to the native caller as usual.
+ *   .debug_frame -- hand-written, and preferred by debuggers: from the push
+ *                   to the return address, the caller's PC and frame pointer
+ *                   are computed from the _PyInterpreterFrame * stashed at
+ *                   CFA-16 (PY_TRANSITION_RAW_ASM, generated).
+ * A foreign-function layer finds this entry point with dlsym() and makes its
+ * call into native code through it; a Python without it simply has no such
+ * symbol. */
+void _PyCode_TransitionShim(void (*thunk)(void *), void *env,
+                            struct _PyInterpreterFrame *frame);
+__asm__(
+"    .pushsection .text\n"
+"    .hidden _PyCode_TransitionShim\n"
+"    .globl _PyCode_TransitionShim\n"
+"    .type _PyCode_TransitionShim, @function\n"
+"_PyCode_TransitionShim:\n"
+"    .cfi_startproc\n"
+"    pushq %rdx\n"                      /* the frame, at CFA-16 */
+".L_pytrans_pushed:\n"
+"    .cfi_adjust_cfa_offset 8\n"
+"    movq %rdi, %rax\n"
+"    movq %rsi, %rdi\n"
+"    call *%rax\n"
+".L_pytrans_returned:\n"
+"    addq $8, %rsp\n"
+".L_pytrans_popped:\n"
+"    .cfi_adjust_cfa_offset -8\n"
+"    ret\n"
+"    .cfi_endproc\n"
+".L_pytrans_end:\n"
+"    .size _PyCode_TransitionShim, .-_PyCode_TransitionShim\n"
+"    .popsection\n"
+"    .pushsection .debug_frame,\"\",@progbits\n"
+".L_pytrans_cie:\n"
+"    .long .L_pytrans_cie_end - .L_pytrans_cie_start\n"
+".L_pytrans_cie_start:\n"
+"    .long 0xffffffff\n"                /* CIE id */
+"    .byte 3\n"                         /* version */
+"    .asciz \"\"\n"                     /* augmentation */
+"    .uleb128 1\n"                      /* code alignment */
+"    .sleb128 -8\n"                     /* data alignment */
+"    .uleb128 16\n"                     /* return address register */
+"    .byte 0x0c\n    .uleb128 7\n    .uleb128 8\n"     /* DW_CFA_def_cfa rsp, 8 */
+"    .byte 0x90\n    .uleb128 1\n"                     /* DW_CFA_offset ra, cfa-8 */
+"    .balign 8\n"
+".L_pytrans_cie_end:\n"
+"    .long .L_pytrans_fde_end - .L_pytrans_fde_start\n"
+".L_pytrans_fde_start:\n"
+"    .long .L_pytrans_cie\n"
+"    .quad _PyCode_TransitionShim\n"
+"    .quad .L_pytrans_end - _PyCode_TransitionShim\n"
+"    .byte 0x02, .L_pytrans_pushed - _PyCode_TransitionShim\n"   /* DW_CFA_advance_loc1 */
+"    .byte 0x0e\n    .uleb128 16\n"                              /* DW_CFA_def_cfa_offset 16 */
+"    .byte 0x0a\n"                                               /* DW_CFA_remember_state */
+PY_TRANSITION_RAW_ASM
+"    .byte 0x02, .L_pytrans_returned - .L_pytrans_pushed\n"
+"    .byte 0x0b\n"                                               /* DW_CFA_restore_state */
+"    .byte 0x02, .L_pytrans_popped - .L_pytrans_returned\n"
+"    .byte 0x0e\n    .uleb128 8\n"                               /* DW_CFA_def_cfa_offset 8 */
+"    .balign 8\n"
+".L_pytrans_fde_end:\n"
+"    .popsection\n");
+
+PyAPI_FUNC(void) _Py_CallNativeFromPython(void (*thunk)(void *), void *env);
+
+void
+_Py_CallNativeFromPython(void (*thunk)(void *), void *env)
+{
+    _PyCode_TransitionShim(thunk, env, _PyThreadState_GET()->current_frame);
 }
 /* -------------------------------------------------------------------------- */
 
