@@ -625,54 +625,85 @@ build_image(uintptr_t low, uintptr_t high, const Buf *subprograms,
     return (char *)image.data;
 }
 
+/* What the debugger has been told, as consecutive stretches of the arena,
+ * each described by one registered image (or by none, when nothing in it was
+ * alive).  A batch is as large as the arena grew between two calls of
+ * _PyCode_RegisterNames. */
+typedef struct {
+    size_t start, end;          /* arena offsets */
+    jit_code_entry *entry;      /* NULL: nothing registered */
+    int stale;                  /* a slot in it has been reused since */
+} NameBatch;
+
+static NameBatch *name_batches;
+static size_t n_name_batches, cap_name_batches;
+static int any_stale_batch;
+
 /* Arena bytes whose code objects the debugger has been told about. */
 static size_t names_upto;
 
 void
-_PyCode_RegisterNames(void)
+_PyCode_ArenaSlotReused(size_t offset)
 {
-    size_t used = _PyCode_ArenaBytes;
-    if (used == names_upto) {
-        return;
+    if (offset >= names_upto) {
+        return;                 /* never described: nothing to withdraw */
     }
-    /* This runs on the way into native code, possibly with an exception
-       pending; converting names must not disturb it. */
-    PyObject *exc = PyErr_GetRaisedException();
+    size_t lo = 0, hi = n_name_batches;
+    while (lo < hi) {           /* the batches are contiguous and ascending */
+        size_t mid = (lo + hi) / 2;
+        if (offset < name_batches[mid].start) {
+            hi = mid;
+        }
+        else if (offset >= name_batches[mid].end) {
+            lo = mid + 1;
+        }
+        else {
+            name_batches[mid].stale = 1;
+            any_stale_batch = 1;
+            return;
+        }
+    }
+}
 
+/* Describe the live code objects in arena[start, end) to the debugger.
+ * Returns the registered entry, or NULL if there was nothing to describe or
+ * no memory to do it with. */
+static jit_code_entry *
+register_range(size_t start, size_t end)
+{
     Buf subprograms = {0}, prog = {0};
     Files files = {0};
     uintptr_t low = 0, high = 0;
-    size_t at = names_upto;
-    while (at < used) {
+    size_t at = start;
+    while (at < end) {
         PyCodeObject *co = (PyCodeObject *)(_PyCode_Arena + at);
         size_t slot = _PyObject_VAR_SIZE(&PyCode_Type, Py_SIZE(co));
         at += (slot + _PyCode_ARENA_ALIGN - 1) & ~(size_t)(_PyCode_ARENA_ALIGN - 1);
         if (Py_REFCNT(co) == 0) {
             continue;                           /* dead */
         }
-        uintptr_t start = (uintptr_t)_PyCode_CODE(co) + _PyCode_ARENA_SIZE;
+        uintptr_t pc = (uintptr_t)_PyCode_CODE(co) + _PyCode_ARENA_SIZE;
         size_t nbytes = (size_t)Py_SIZE(co) * sizeof(_Py_CODEUNIT);
         if (low == 0) {
-            low = start;
+            low = pc;
         }
-        high = start + nbytes;
+        high = pc + nbytes;
 
         unsigned file = files_index(&files, co->co_filename);
         buf_uleb(&subprograms, 2);
         buf_str(&subprograms, co->co_qualname);
-        buf_u64(&subprograms, start);
+        buf_u64(&subprograms, pc);
         buf_u64(&subprograms, nbytes);
         buf_uleb(&subprograms, file);
         buf_u32(&subprograms, (uint32_t)co->co_firstlineno);
-        line_sequence(&prog, co, start, nbytes, file);
+        line_sequence(&prog, co, pc, nbytes, file);
     }
-    /* Whatever happens below, these objects are not looked at again. */
-    names_upto = used;
 
+    jit_code_entry *entry = NULL;
     if (low != 0 && !subprograms.failed && !prog.failed && !files.table.failed) {
         size_t size;
         char *image = build_image(low, high, &subprograms, &files, &prog, &size);
-        jit_code_entry *entry = image ? PyMem_RawCalloc(1, sizeof(*entry)) : NULL;
+        entry = image ? PyMem_RawCalloc(1, sizeof(*entry)) : NULL;
         if (entry != NULL) {
             entry->symfile_addr = image;
             entry->symfile_size = size;
@@ -693,5 +724,75 @@ _PyCode_RegisterNames(void)
     PyMem_RawFree(prog.data);
     PyMem_RawFree(files.table.data);
     PyMem_RawFree(files.names);
+    return entry;
+}
+
+/* Take back what register_range() gave the debugger. */
+static void
+unregister_entry(jit_code_entry *entry)
+{
+    if (entry->prev_entry != NULL) {
+        entry->prev_entry->next_entry = entry->next_entry;
+    }
+    else {
+        __jit_debug_descriptor.first_entry = entry->next_entry;
+    }
+    if (entry->next_entry != NULL) {
+        entry->next_entry->prev_entry = entry->prev_entry;
+    }
+    __jit_debug_descriptor.relevant_entry = entry;
+    __jit_debug_descriptor.action_flag = 2;                 /* JIT_UNREGISTER_FN */
+    __jit_debug_register_code();
+    PyMem_RawFree((void *)entry->symfile_addr);
+    PyMem_RawFree(entry);
+}
+
+void
+_PyCode_RegisterNames(void)
+{
+    size_t used = _PyCode_ArenaBytes;
+    if (used == names_upto && !any_stale_batch) {
+        return;
+    }
+    /* This runs on the way into native code, possibly with an exception
+       pending; converting names must not disturb it. */
+    PyObject *exc = PyErr_GetRaisedException();
+
+    /* Batches in which a slot now holds a different code object: what the
+       debugger knows about them is wrong.  Describe them afresh. */
+    if (any_stale_batch) {
+        for (size_t i = 0; i < n_name_batches; i++) {
+            NameBatch *b = &name_batches[i];
+            if (b->stale) {
+                if (b->entry != NULL) {
+                    unregister_entry(b->entry);
+                }
+                b->entry = register_range(b->start, b->end);
+                b->stale = 0;
+            }
+        }
+        any_stale_batch = 0;
+    }
+
+    /* What the arena has grown by since last time. */
+    if (used != names_upto) {
+        if (n_name_batches == cap_name_batches) {
+            size_t cap = cap_name_batches ? cap_name_batches * 2 : 16;
+            NameBatch *batches = PyMem_RawRealloc(name_batches, cap * sizeof(*batches));
+            if (batches != NULL) {
+                name_batches = batches;
+                cap_name_batches = cap;
+            }
+        }
+        if (n_name_batches < cap_name_batches) {
+            NameBatch *b = &name_batches[n_name_batches++];
+            b->start = names_upto;
+            b->end = used;
+            b->stale = 0;
+            b->entry = register_range(names_upto, used);
+            names_upto = used;
+        }
+        /* else: out of memory for the bookkeeping; try again next time. */
+    }
     PyErr_SetRaisedException(exc);
 }

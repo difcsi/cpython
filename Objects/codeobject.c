@@ -715,7 +715,9 @@ error:
  * never read, written or executed; it exists so that those PCs fall inside
  * this binary, in a code-flagged section, where one entry of frame
  * information (Python/frame_unwind.c) covers them all.
- * Arena memory is never reused (PoC). */
+ *
+ * The arena only grows, but the slot of a dead code object is reused by the
+ * next one of exactly its size. */
 __asm__(
 "    .pushsection pycode_arena,\"awx\",@nobits\n"
 "    .balign 4096\n"
@@ -733,18 +735,65 @@ __asm__(
 
 size_t _PyCode_ArenaBytes;
 
+/* Dead slots, chained through the word after the object header (which
+ * stays as it was: type, size, and a reference count of zero).  A slot is
+ * only ever reused whole, so a chain is searched for one of the exact size;
+ * slots of different sizes share a bucket, and the search gives up after a
+ * few links rather than walk a long chain. */
+typedef struct code_arena_dead {
+    PyVarObject header;
+    struct code_arena_dead *next;
+} code_arena_dead;
+
+#define CODE_ARENA_BUCKETS 512
+#define CODE_ARENA_SEARCH 8
+static code_arena_dead *code_arena_free_slots[CODE_ARENA_BUCKETS];
+
+static size_t
+code_arena_slot_size(Py_ssize_t nitems)
+{
+    return (_PyObject_VAR_SIZE(&PyCode_Type, nitems) + _PyCode_ARENA_ALIGN - 1)
+           & ~(size_t)(_PyCode_ARENA_ALIGN - 1);
+}
+
 static PyCodeObject *
 code_arena_new(Py_ssize_t nitems)
 {
-    size_t nbytes = (_PyObject_VAR_SIZE(&PyCode_Type, nitems) + _PyCode_ARENA_ALIGN - 1)
-                    & ~(size_t)(_PyCode_ARENA_ALIGN - 1);
-    if (_PyCode_ArenaBytes + nbytes > _PyCode_ARENA_SIZE) {
-        return NULL;
+    size_t nbytes = code_arena_slot_size(nitems);
+    PyVarObject *op = NULL;
+
+    code_arena_dead **link = &code_arena_free_slots[
+        (nbytes / _PyCode_ARENA_ALIGN) % CODE_ARENA_BUCKETS];
+    for (int i = 0; *link != NULL && i < CODE_ARENA_SEARCH; i++) {
+        if (Py_SIZE(&(*link)->header) == nitems) {
+            op = &(*link)->header;
+            *link = (*link)->next;
+            _PyCode_ArenaSlotReused((size_t)((char *)op - _PyCode_Arena));
+            break;
+        }
+        link = &(*link)->next;
     }
-    PyVarObject *op = (PyVarObject *)(_PyCode_Arena + _PyCode_ArenaBytes);
-    _PyCode_ArenaBytes += nbytes;
+    if (op == NULL) {
+        if (_PyCode_ArenaBytes + nbytes > _PyCode_ARENA_SIZE) {
+            return NULL;
+        }
+        op = (PyVarObject *)(_PyCode_Arena + _PyCode_ArenaBytes);
+        _PyCode_ArenaBytes += nbytes;
+    }
     _PyObject_InitVar(op, &PyCode_Type, nitems);
     return (PyCodeObject *)op;
+}
+
+/* The object has been torn down; its slot can be used again. */
+static void
+code_arena_free(PyCodeObject *co)
+{
+    assert(Py_REFCNT(co) == 0);
+    code_arena_dead *dead = (code_arena_dead *)co;
+    code_arena_dead **bucket = &code_arena_free_slots[
+        (code_arena_slot_size(Py_SIZE(co)) / _PyCode_ARENA_ALIGN) % CODE_ARENA_BUCKETS];
+    dead->next = *bucket;
+    *bucket = dead;
 }
 /* -------------------------------------------------------------------------- */
 
@@ -2512,8 +2561,9 @@ code_dealloc(PyObject *self)
     }
     PyMem_Free(co->co_tlbc);
 #endif
-    /* PoC: arena memory is never reused (was PyObject_Free(co)).  The dead
-       object stays where it is, recognisable by its zero reference count. */
+    /* PoC: was PyObject_Free(co).  The dead object stays where it is,
+       recognisable by its zero reference count, until its slot is reused. */
+    code_arena_free(co);
 }
 
 #ifdef Py_GIL_DISABLED

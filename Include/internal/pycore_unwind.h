@@ -35,10 +35,18 @@ extern "C" {
 extern char _PyCode_Arena[], _PyCode_Shadow[];
 
 /* Bytes of the arena handed out so far.  Code objects are laid out end to
- * end from _PyCode_Arena, each rounded up to _PyCode_ARENA_ALIGN; one whose
- * reference count is zero is dead (its memory is not reused). */
+ * end from _PyCode_Arena in slots, each rounded up to _PyCode_ARENA_ALIGN.
+ * A slot whose object has a reference count of zero is dead; it keeps its
+ * object header, so the arena can always be walked slot by slot, and is
+ * reused only by a code object of exactly its size, so the slots never
+ * move. */
 #define _PyCode_ARENA_ALIGN 16
-extern size_t _PyCode_ArenaBytes;
+PyAPI_DATA(size_t) _PyCode_ArenaBytes;
+
+/* The slot at this arena offset has been given to a new code object.  If the
+ * debugger was told a name for what used to be there, that description is
+ * withdrawn and remade at the next _PyCode_RegisterNames(). */
+extern void _PyCode_ArenaSlotReused(size_t offset);
 
 /* ---- the interpreter loop's entry frame ----------------------------------- */
 
