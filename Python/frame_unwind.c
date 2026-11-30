@@ -197,12 +197,34 @@ __asm__(
 "    .balign 8\n"
 ".Lpyunw_cie_end:\n"
 
+/* The same again for Python frames, with the augmentation "zV": V for
+ * virtual, frames that are not laid out on the machine stack, so that their
+ * CFA is only a name for them.  A debugger that knows the letter need not
+ * insist that such a frame's CFA lie above its callee's; one that does not
+ * know it skips it, as the z prefix allows, and the synthetic CFA keeps it
+ * content up to the depth where that overshoots the real stack. */
+".Lpyunw_vcie:\n"
+"    .long .Lpyunw_vcie_end - .Lpyunw_vcie_start\n"
+".Lpyunw_vcie_start:\n"
+"    .long 0xffffffff\n"                        /* CIE id */
+"    .byte 3\n"                                 /* version */
+"    .asciz \"zV\"\n"                           /* augmentation */
+"    .uleb128 1\n"                              /* code alignment */
+"    .sleb128 -8\n"                             /* data alignment */
+"    .uleb128 16\n"                             /* return address register */
+"    .uleb128 0\n"                              /* augmentation data length */
+"    .byte 0x0c\n    .uleb128 7\n    .uleb128 8\n"   /* DW_CFA_def_cfa rsp, 8 */
+"    .byte 0x90\n    .uleb128 1\n"                   /* DW_CFA_offset ra, cfa-8 */
+"    .balign 8\n"
+".Lpyunw_vcie_end:\n"
+
 /* Any PC in the shadow range: a Python frame. */
 "    .long .Lpyunw_py_end - .Lpyunw_py_start\n"
 ".Lpyunw_py_start:\n"
-"    .long .Lpyunw_cie\n"
+"    .long .Lpyunw_vcie\n"
 "    .quad _PyCode_Shadow\n"
 "    .quad PYUNW_shadow\n"
+"    .uleb128 0\n"                              /* augmentation data length */
 "    .byte 0x0c\n    .uleb128 7\n    .uleb128 1\n"   /* DW_CFA_def_cfa rsp, 1 */
 "    pyunw_rule 12, pyunw_from_frame, pyunw_py_frame, pyunw_native_ctx, PYUNW_ctx_r12\n"
 "    pyunw_rule 16, pyunw_from_frame, pyunw_py_pc,    pyunw_native_ctx, PYUNW_ctx_pc\n"
