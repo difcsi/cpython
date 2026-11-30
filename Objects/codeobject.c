@@ -14,6 +14,7 @@
 #include "pycore_pymem.h"         // _PyMem_FreeDelayed()
 #include "pycore_pystate.h"       // _PyInterpreterState_GET()
 #include "pycore_setobject.h"     // _PySet_NextEntry()
+#include "pycore_unwind.h"        // _PyCode_Arena
 #include "pycore_tuple.h"         // _PyTuple_ITEMS()
 #include "pycore_unicodeobject.h" // _PyUnicode_InternImmortal()
 #include "pycore_uniqueid.h"      // _PyObject_AssignUniqueId()
@@ -706,129 +707,44 @@ error:
 
 /* The caller is responsible for ensuring that the given data is valid. */
 
-/* ---- PoC: bytecode-keyed unwinding ---------------------------------------
- * Code objects (and so their inline bytecode) are allocated from a reserved
+/* ---- PoC: bytecode-keyed unwinding (see pycore_unwind.h) ------------------
+ * Code objects, and so their inline bytecode, are allocated from a reserved
  * arena rather than from the object allocator.  A second range of the same
  * size, the "shadow", follows it: a frame's PC, as far as an unwinder is
- * concerned, is its bytecode address plus PYCODE_ARENA_SIZE.  The shadow is
+ * concerned, is its bytecode address plus _PyCode_ARENA_SIZE.  The shadow is
  * never read, written or executed; it exists so that those PCs fall inside
- * this binary, in a code-flagged section, covered by ONE hand-written FDE
- * whose rules (code_arena_cfi.h) walk the _PyInterpreterFrame chain.
- * Using shadow addresses rather than the bytecode's own keeps a debugger's
- * return-address breakpoints out of live bytecode.
- * Nothing is ever freed (PoC). */
-#define PYCODE_ARENA_SIZE 0x10000000
-#include "code_arena_cfi.h"             /* PY_BYTECODE_CFI_ASM, PY_TRANSITION_RAW_ASM */
-extern char _PyCode_Arena[], _PyCode_Shadow[];
+ * this binary, in a code-flagged section, where one entry of frame
+ * information (Python/frame_unwind.c) covers them all.
+ * Arena memory is never reused (PoC). */
 __asm__(
 "    .pushsection pycode_arena,\"awx\",@nobits\n"
 "    .balign 4096\n"
 "    .globl _PyCode_Arena\n"
 "    .type _PyCode_Arena, @object\n"
-"_PyCode_Arena:\n"                      /* the real code objects */
-"    .skip 0x10000000\n"
+"_PyCode_Arena:\n"
+"    .skip " Py_STRINGIFY(_PyCode_ARENA_SIZE) "\n"
 "    .size _PyCode_Arena, .-_PyCode_Arena\n"
 "    .globl _PyCode_Shadow\n"
 "    .type _PyCode_Shadow, @function\n"
-"_PyCode_Shadow:\n"                     /* PC space: arena address + 0x10000000 */
-"    .cfi_startproc\n"
-PY_BYTECODE_CFI_ASM
-"    .skip 0x10000000\n"
-"    .cfi_endproc\n"
+"_PyCode_Shadow:\n"
+"    .skip " Py_STRINGIFY(_PyCode_ARENA_SIZE) "\n"
 "    .size _PyCode_Shadow, .-_PyCode_Shadow\n"
 "    .popsection\n");
-static size_t code_arena_used;
+
+size_t _PyCode_ArenaBytes;
 
 static PyCodeObject *
 code_arena_new(Py_ssize_t nitems)
 {
-    size_t nbytes = (_PyObject_VAR_SIZE(&PyCode_Type, nitems) + 15) & ~(size_t)15;
-    if (code_arena_used + nbytes > PYCODE_ARENA_SIZE) {
+    size_t nbytes = (_PyObject_VAR_SIZE(&PyCode_Type, nitems) + _PyCode_ARENA_ALIGN - 1)
+                    & ~(size_t)(_PyCode_ARENA_ALIGN - 1);
+    if (_PyCode_ArenaBytes + nbytes > _PyCode_ARENA_SIZE) {
         return NULL;
     }
-    PyVarObject *op = (PyVarObject *)(_PyCode_Arena + code_arena_used);
-    code_arena_used += nbytes;
+    PyVarObject *op = (PyVarObject *)(_PyCode_Arena + _PyCode_ArenaBytes);
+    _PyCode_ArenaBytes += nbytes;
     _PyObject_InitVar(op, &PyCode_Type, nitems);
     return (PyCodeObject *)op;
-}
-
-/* The native-call transition.
- *
- *     void _Py_CallNativeFromPython(void (*thunk)(void *), void *env);
- *
- * calls thunk(env).  While that call is in progress, a debugger unwinding out
- * of it sees the Python frame that is current now as the caller, in place of
- * the interpreter's C frames: the shim below has two descriptions.
- *   .eh_frame    -- the truth.  Run-time unwinders (C++ exceptions,
- *                   backtrace()) return to the native caller as usual.
- *   .debug_frame -- hand-written, and preferred by debuggers: from the push
- *                   to the return address, the caller's PC and frame pointer
- *                   are computed from the _PyInterpreterFrame * stashed at
- *                   CFA-16 (PY_TRANSITION_RAW_ASM, generated).
- * A foreign-function layer finds this entry point with dlsym() and makes its
- * call into native code through it; a Python without it simply has no such
- * symbol. */
-void _PyCode_TransitionShim(void (*thunk)(void *), void *env,
-                            struct _PyInterpreterFrame *frame);
-__asm__(
-"    .pushsection .text\n"
-"    .hidden _PyCode_TransitionShim\n"
-"    .globl _PyCode_TransitionShim\n"
-"    .type _PyCode_TransitionShim, @function\n"
-"_PyCode_TransitionShim:\n"
-"    .cfi_startproc\n"
-"    pushq %rdx\n"                      /* the frame, at CFA-16 */
-".L_pytrans_pushed:\n"
-"    .cfi_adjust_cfa_offset 8\n"
-"    movq %rdi, %rax\n"
-"    movq %rsi, %rdi\n"
-"    call *%rax\n"
-".L_pytrans_returned:\n"
-"    addq $8, %rsp\n"
-".L_pytrans_popped:\n"
-"    .cfi_adjust_cfa_offset -8\n"
-"    ret\n"
-"    .cfi_endproc\n"
-".L_pytrans_end:\n"
-"    .size _PyCode_TransitionShim, .-_PyCode_TransitionShim\n"
-"    .popsection\n"
-"    .pushsection .debug_frame,\"\",@progbits\n"
-".L_pytrans_cie:\n"
-"    .long .L_pytrans_cie_end - .L_pytrans_cie_start\n"
-".L_pytrans_cie_start:\n"
-"    .long 0xffffffff\n"                /* CIE id */
-"    .byte 3\n"                         /* version */
-"    .asciz \"\"\n"                     /* augmentation */
-"    .uleb128 1\n"                      /* code alignment */
-"    .sleb128 -8\n"                     /* data alignment */
-"    .uleb128 16\n"                     /* return address register */
-"    .byte 0x0c\n    .uleb128 7\n    .uleb128 8\n"     /* DW_CFA_def_cfa rsp, 8 */
-"    .byte 0x90\n    .uleb128 1\n"                     /* DW_CFA_offset ra, cfa-8 */
-"    .balign 8\n"
-".L_pytrans_cie_end:\n"
-"    .long .L_pytrans_fde_end - .L_pytrans_fde_start\n"
-".L_pytrans_fde_start:\n"
-"    .long .L_pytrans_cie\n"
-"    .quad _PyCode_TransitionShim\n"
-"    .quad .L_pytrans_end - _PyCode_TransitionShim\n"
-"    .byte 0x02, .L_pytrans_pushed - _PyCode_TransitionShim\n"   /* DW_CFA_advance_loc1 */
-"    .byte 0x0e\n    .uleb128 16\n"                              /* DW_CFA_def_cfa_offset 16 */
-"    .byte 0x0a\n"                                               /* DW_CFA_remember_state */
-PY_TRANSITION_RAW_ASM
-"    .byte 0x02, .L_pytrans_returned - .L_pytrans_pushed\n"
-"    .byte 0x0b\n"                                               /* DW_CFA_restore_state */
-"    .byte 0x02, .L_pytrans_popped - .L_pytrans_returned\n"
-"    .byte 0x0e\n    .uleb128 8\n"                               /* DW_CFA_def_cfa_offset 8 */
-"    .balign 8\n"
-".L_pytrans_fde_end:\n"
-"    .popsection\n");
-
-PyAPI_FUNC(void) _Py_CallNativeFromPython(void (*thunk)(void *), void *env);
-
-void
-_Py_CallNativeFromPython(void (*thunk)(void *), void *env)
-{
-    _PyCode_TransitionShim(thunk, env, _PyThreadState_GET()->current_frame);
 }
 /* -------------------------------------------------------------------------- */
 
@@ -2596,7 +2512,8 @@ code_dealloc(PyObject *self)
     }
     PyMem_Free(co->co_tlbc);
 #endif
-    (void)co;  /* PoC: arena memory is never reused (was PyObject_Free) */
+    /* PoC: arena memory is never reused (was PyObject_Free(co)).  The dead
+       object stays where it is, recognisable by its zero reference count. */
 }
 
 #ifdef Py_GIL_DISABLED

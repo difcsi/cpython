@@ -441,6 +441,7 @@ PYTHON_OBJS=	\
 		Python/errors.o \
 		Python/flowgraph.o \
 		Python/frame.o \
+		Python/frame_unwind.o \
 		Python/frozenmain.o \
 		Python/future.o \
 		Python/gc.o \
@@ -1439,6 +1440,7 @@ PYTHON_HEADERS= \
 		$(srcdir)/Include/internal/pycore_unicodeobject.h \
 		$(srcdir)/Include/internal/pycore_unicodeobject_generated.h \
 		$(srcdir)/Include/internal/pycore_unionobject.h \
+		$(srcdir)/Include/internal/pycore_unwind.h \
 		$(srcdir)/Include/internal/pycore_uniqueid.h \
 		$(srcdir)/Include/internal/pycore_uop.h \
 		$(srcdir)/Include/internal/pycore_uop_ids.h \

@@ -40,6 +40,7 @@
 #include "pycore_traceback.h"     // _PyTraceBack_FromFrame
 #include "pycore_tuple.h"         // _PyTuple_ITEMS()
 #include "pycore_uop_ids.h"       // Uops
+#include "pycore_unwind.h"        // _PyEntryFrame
 
 #include "dictobject.h"
 #include "frameobject.h"          // _PyInterpreterFrame_GetLine
@@ -1452,11 +1453,6 @@ stop_tracing_and_jit(PyThreadState *tstate, _PyInterpreterFrame *frame)
 #define DONT_SLP_VECTORIZE
 #endif
 
-typedef struct {
-    _PyInterpreterFrame frame;
-    _PyStackRef stack[1];
-} _PyEntryFrame;
-
 PyObject* _Py_HOT_FUNCTION DONT_SLP_VECTORIZE
 _PyEval_EvalFrameDefault(PyThreadState *tstate, _PyInterpreterFrame *frame, int throwflag)
 {
@@ -1514,6 +1510,11 @@ _PyEval_EvalFrameDefault(PyThreadState *tstate, _PyInterpreterFrame *frame, int 
 #ifdef Py_DEBUG
     entry.frame.lltrace = 0;
 #endif
+    if (tstate->current_frame == NULL) {
+        /* PoC: the outermost loop of this thread is where a debugger carries
+           on natively once the Python frames run out (pycore_unwind.h). */
+        _Py_UNWIND_CAPTURE(&entry.unwind);
+    }
     /* Push frame */
     entry.frame.previous = tstate->current_frame;
     frame->previous = &entry.frame;
